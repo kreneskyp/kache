@@ -1838,6 +1838,40 @@ fn cache_clear_orphan_repair_reports_a_refused_unlink() {
     assert_eq!(std::fs::read(&blob).unwrap(), payload);
 }
 
+#[cfg(unix)]
+#[test]
+fn cache_clear_orphan_scan_refuses_unreadable_root_and_shard() {
+    use std::os::unix::fs::PermissionsExt;
+
+    for option in ["--repair", "--verify"] {
+        for unreadable_root in [false, true] {
+            let e = env();
+            let payload = b"aged orphan behind an unreadable directory";
+            let hash = blake3::hash(payload).to_hex().to_string();
+            let root = e.cache.join("store/blobs");
+            let shard = root.join(&hash[..2]);
+            std::fs::create_dir_all(&shard).unwrap();
+            let blob = shard.join(&hash);
+            std::fs::write(&blob, payload).unwrap();
+            filetime::set_file_mtime(&blob, filetime::FileTime::from_unix_time(1, 0)).unwrap();
+            let unreadable = if unreadable_root { &root } else { &shard };
+            std::fs::set_permissions(unreadable, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+            let result = e.cmd().args(["doctor", option]).output().unwrap();
+            std::fs::set_permissions(unreadable, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+            assert!(!result.status.success(), "{option}, unreadable_root={unreadable_root}");
+            let error = String::from_utf8_lossy(&result.stderr);
+            assert!(error.contains("reading blob directory"), "{error}");
+            assert!(error.contains(&unreadable.display().to_string()), "{error}");
+            let output = String::from_utf8_lossy(&result.stdout);
+            assert!(!output.contains("Cache verification complete"), "{output}");
+            assert!(!output.contains("Blobs: 0 total"), "{output}");
+            assert_eq!(std::fs::read(&blob).unwrap(), payload);
+        }
+    }
+}
+
 #[test]
 fn why_miss_on_unknown_crate_succeeds() {
     let e = env();

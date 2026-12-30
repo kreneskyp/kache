@@ -10324,25 +10324,41 @@ fn verify_store(config: &Config, checksums: bool, repair: bool) -> Result<Verify
     let mut total_blobs_on_disk: usize = 0;
     let mut orphaned_blobs: usize = 0;
 
-    if blobs_dir.exists()
-        && let Ok(prefix_dirs) = std::fs::read_dir(&blobs_dir)
+    if blobs_dir
+        .try_exists()
+        .with_context(|| format!("checking blob directory {}", blobs_dir.display()))?
     {
-        for prefix_entry in prefix_dirs.flatten() {
-            if !prefix_entry.path().is_dir() {
+        let prefix_dirs = std::fs::read_dir(&blobs_dir)
+            .with_context(|| format!("reading blob directory {}", blobs_dir.display()))?;
+        for prefix_entry in prefix_dirs {
+            let prefix_entry = prefix_entry
+                .with_context(|| format!("reading blob directory {}", blobs_dir.display()))?;
+            let prefix = prefix_entry.path();
+            if !prefix_entry
+                .file_type()
+                .with_context(|| format!("reading blob directory entry {}", prefix.display()))?
+                .is_dir()
+            {
                 continue;
             }
-            if let Ok(blob_files) = std::fs::read_dir(prefix_entry.path()) {
-                for blob_entry in blob_files.flatten() {
-                    let path = blob_entry.path();
-                    if !path.is_file() {
-                        continue;
-                    }
-                    total_blobs_on_disk += 1;
-                    if let Some(name) = path.file_name().and_then(|n| n.to_str())
-                        && !referenced_blobs.contains(name)
-                    {
-                        orphaned_blobs += 1;
-                    }
+            let blob_files = std::fs::read_dir(&prefix)
+                .with_context(|| format!("reading blob directory {}", prefix.display()))?;
+            for blob_entry in blob_files {
+                let blob_entry = blob_entry
+                    .with_context(|| format!("reading blob directory {}", prefix.display()))?;
+                let path = blob_entry.path();
+                if !blob_entry
+                    .file_type()
+                    .with_context(|| format!("reading blob directory entry {}", path.display()))?
+                    .is_file()
+                {
+                    continue;
+                }
+                total_blobs_on_disk += 1;
+                if let Some(name) = path.file_name().and_then(|n| n.to_str())
+                    && !referenced_blobs.contains(name)
+                {
+                    orphaned_blobs += 1;
                 }
             }
         }

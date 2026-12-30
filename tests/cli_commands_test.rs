@@ -1829,7 +1829,10 @@ fn cache_clear_orphan_repair_reports_a_refused_unlink() {
 
     assert!(!result.status.success());
     let error = String::from_utf8_lossy(&result.stderr);
-    assert!(error.contains("orphan-blob repair is incomplete"), "{error}");
+    assert!(
+        error.contains("orphan-blob repair is incomplete"),
+        "{error}"
+    );
     assert!(error.contains(&blob.display().to_string()), "{error}");
     assert!(!String::from_utf8_lossy(&result.stdout).contains("Repairing: unlinked"));
     assert_eq!(std::fs::read(&blob).unwrap(), payload);

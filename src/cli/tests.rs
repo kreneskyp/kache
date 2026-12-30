@@ -2298,7 +2298,7 @@ fn profiles_are_found_by_what_cargo_wrote_into_them() {
 
 #[test]
 fn targets_inside_worktree_containers_are_found() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = target_discovery_fixture();
     for workspace in [
         ".worktrees/feature",
         ".claude/worktrees/agent-1",
@@ -2323,6 +2323,15 @@ fn targets_inside_worktree_containers_are_found() {
             std::path::PathBuf::from(".worktrees/feature/target"),
         ]
     );
+}
+
+/// Automatic discovery skips macOS /private, including its default temp area.
+fn target_discovery_fixture() -> tempfile::TempDir {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tmp")
+        .join("target-discovery");
+    fs::create_dir_all(&root).unwrap();
+    tempfile::tempdir_in(root).unwrap()
 }
 
 #[test]
@@ -2408,7 +2417,7 @@ fn test_find_target_dirs_empty() {
 
 #[test]
 fn test_find_target_dirs_with_cargo_project() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = target_discovery_fixture();
     let project = dir.path().join("myproject");
     fs::create_dir(&project).unwrap();
     fs::write(project.join("Cargo.toml"), "[package]\nname = \"test\"").unwrap();

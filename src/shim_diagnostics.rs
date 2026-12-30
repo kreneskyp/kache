@@ -247,7 +247,7 @@ mod tests {
         assert_eq!(std::env::var("KACHE_CARGO_SHIM_DEPTH").unwrap(), "8");
         let mode = std::env::var("KACHE_SHIM_TEST_MODE").unwrap();
         match mode.as_str() {
-            "ok" => println!("cargo 1.99.0\nrustdoc 1.99.0"),
+            "ok" => println!("\ncargo 1.99.0\nrustdoc 1.99.0"),
             "proxy" => {
                 assert!(fixture("ok").status().unwrap().success());
             }
@@ -286,7 +286,7 @@ mod tests {
                     // The probe must stop this child even after its leader exits.
                     let ready = std::env::var_os("KACHE_SHIM_TEST_READY").unwrap();
                     wait_for_child_lock(Path::new(&ready), &mode);
-                    println!("cargo 1.99.0");
+                    println!("\ncargo 1.99.0");
                     std::process::exit(0);
                 }
             }

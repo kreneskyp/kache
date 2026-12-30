@@ -7692,11 +7692,17 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         };
         drop_index_rows()?;
         let store_dir = self.config.store_dir();
-        if store_dir.exists() {
+        if store_dir
+            .try_exists()
+            .with_context(|| format!("checking store directory {}", store_dir.display()))?
+        {
             // Unix can unlink read-only files without changing shared modes.
             // Windows needs their read-only attribute cleared first.
-            for entry in fs::read_dir(&store_dir)? {
-                let entry = entry?;
+            for entry in fs::read_dir(&store_dir)
+                .with_context(|| format!("reading store directory {}", store_dir.display()))?
+            {
+                let entry = entry
+                    .with_context(|| format!("reading store directory {}", store_dir.display()))?;
                 let path = entry.path();
                 if entry.file_type()?.is_dir() {
                     #[cfg(windows)]

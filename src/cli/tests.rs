@@ -9929,12 +9929,12 @@ fn cache_cleaning_previews_without_removing_and_removes_on_yes() {
 fn a_cache_preview_says_what_each_clean_would_do() {
     assert_eq!(
         cache_preview(&CacheClean::OlderThan(48), 3, 2048),
-        "Cache is 2.0 KiB in 3 entries. This would evict the entries older than 2d."
+        "Cache index records 2.0 KiB of blob contents in 3 entries. This would evict the entries older than 2d."
     );
     assert!(cache_preview(&CacheClean::StaleSchema, 3, 2048).contains("not keyed by schema"));
     assert_eq!(
         cache_preview(&CacheClean::All, 1, 1024),
-        "Would remove all 1 cache entry (1.0 KiB)."
+        "Would remove all 1 cache entry (1.0 KiB registered blob contents)."
     );
     assert_eq!(
         cache_preview(&CacheClean::Crate("serde".into()), 2, 1024),
@@ -9944,6 +9944,17 @@ fn a_cache_preview_says_what_each_clean_would_do() {
         cache_preview(&CacheClean::Crate("serde".into()), 0, 0),
         "No cache entries for 'serde'."
     );
+}
+
+#[test]
+fn a_cache_clear_report_distinguishes_the_index_from_disk_usage() {
+    assert_eq!(
+        cache_clear_summary(0, 0),
+        "Removed local cache contents. Current index: 0 entries, 0 B registered blob contents.\nConcurrent builds may publish new data. This is not allocated disk usage: target files and the live index can retain space.\nUse `kache doctor --repair` for unreferenced blob files."
+    );
+    let concurrent = cache_clear_summary(3, 2048);
+    assert!(concurrent.contains("3 entries, 2.0 KiB registered blob contents"));
+    assert!(!concurrent.contains("Cleared entire local store"));
 }
 
 #[test]
@@ -10156,7 +10167,7 @@ fn a_cache_clean_decides_from_what_it_counted() {
         cache_action(CacheClean::All, 3, 2048, false, false).unwrap(),
         CacheAction::Purge {
             crate_name: None,
-            question: "Remove all 3 cache entries (2.0 KiB)?".into(),
+            question: "Remove all 3 cache entries (2.0 KiB registered blob contents)?".into(),
         }
     );
     assert!(cache_action(CacheClean::All, 3, 2048, false, true).is_err());

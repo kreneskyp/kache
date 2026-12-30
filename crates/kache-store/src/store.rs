@@ -409,6 +409,19 @@ fn unlink_blob(blob: &Path) {
     }
 }
 
+fn remove_store_directory(path: &Path) -> Result<()> {
+    match fs::remove_dir_all(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).with_context(|| {
+            format!(
+                "removing store directory {}; cache clear is incomplete",
+                path.display()
+            )
+        }),
+    }
+}
+
 fn hardlink_eligible<P: ArtifactPolicy>(store_name: &str, executable: bool) -> bool {
     if executable {
         return false;
@@ -1509,7 +1522,8 @@ pub struct OrphanSweepStats {
     pub scanned: usize,
     /// Orphan blobs (no `blobs` row) unlinked.
     pub removed: usize,
-    /// Bytes reclaimed by the sweep.
+    /// File-content bytes unlinked, not necessarily disk blocks freed when
+    /// another output shares the inode or its blocks.
     pub bytes_reclaimed: u64,
 }
 
@@ -6534,9 +6548,17 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
     /// so even if this races a `put` adopting a long-lived orphan, that put's
     /// Phase 2 re-materializes the blob before committing a reference to it.
     pub fn sweep_orphan_blobs(&self, min_age: Duration) -> Result<OrphanSweepStats> {
+        self.sweep_orphan_blobs_after_scan(min_age, || {})
+    }
+
+    fn sweep_orphan_blobs_after_scan(
+        &self,
+        min_age: Duration,
+        after_scan: impl FnOnce(),
+    ) -> Result<OrphanSweepStats> {
         self.refuse_write("sweep orphan blobs")?;
         let blobs_dir = self.config.store_dir().join("blobs");
-        if !blobs_dir.exists() {
+        if !blobs_dir.try_exists()? {
             return Ok(OrphanSweepStats::default());
         }
 
@@ -6545,14 +6567,15 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         let now = std::time::SystemTime::now();
         let mut candidates: Vec<(String, PathBuf, u64)> = Vec::new();
         let mut scanned = 0usize;
-        for shard in fs::read_dir(&blobs_dir)?.flatten() {
-            if !shard.path().is_dir() {
+        for shard in fs::read_dir(&blobs_dir)? {
+            let shard = shard?;
+            if !shard.file_type()?.is_dir() {
                 continue;
             }
-            let Ok(files) = fs::read_dir(shard.path()) else {
-                continue;
-            };
-            for file in files.flatten() {
+            let files = fs::read_dir(shard.path())
+                .with_context(|| format!("reading blob directory {}", shard.path().display()))?;
+            for file in files {
+                let file = file?;
                 let path = file.path();
                 let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                     continue;
@@ -6560,7 +6583,9 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
                 if !is_blob_hash_name(name) {
                     continue;
                 }
-                let Ok(meta) = file.metadata() else { continue };
+                let meta = file
+                    .metadata()
+                    .with_context(|| format!("reading blob metadata {}", path.display()))?;
                 if !meta.is_file() {
                     continue;
                 }
@@ -6584,6 +6609,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         if candidates.is_empty() {
             return Ok(stats);
         }
+        after_scan();
 
         // Phase B (write lock held): re-check each candidate against the live
         // `blobs` table and unlink the unreferenced ones. `BEGIN IMMEDIATE`
@@ -6600,9 +6626,18 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
                 if referenced.contains(hash) {
                     continue;
                 }
-                unlink_blob(path);
-                stats.removed += 1;
-                stats.bytes_reclaimed += *size;
+                match crate::atomic::remove_file_robust(path) {
+                    Ok(()) => {
+                        stats.removed += 1;
+                        stats.bytes_reclaimed += *size;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        set_blob_readonly(path);
+                        return Err(error)
+                            .with_context(|| format!("removing orphan blob {}", path.display()));
+                    }
+                }
             }
             Ok(())
         })();
@@ -7670,13 +7705,22 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         };
         drop_index_rows()?;
         let store_dir = self.config.store_dir();
-        if store_dir.exists() {
-            // Make everything writable recursively, then remove all subdirs
-            for entry in fs::read_dir(&store_dir)?.flatten() {
+        if store_dir
+            .try_exists()
+            .with_context(|| format!("checking store directory {}", store_dir.display()))?
+        {
+            // Unix can unlink read-only files without changing shared modes.
+            // Windows needs their read-only attribute cleared first.
+            for entry in fs::read_dir(&store_dir)
+                .with_context(|| format!("reading store directory {}", store_dir.display()))?
+            {
+                let entry = entry
+                    .with_context(|| format!("reading store directory {}", store_dir.display()))?;
                 let path = entry.path();
-                if path.is_dir() {
-                    Self::make_writable_recursive(&path);
-                    let _ = fs::remove_dir_all(&path);
+                if entry.file_type()?.is_dir() {
+                    #[cfg(windows)]
+                    Self::make_writable_recursive(&path)?;
+                    remove_store_directory(&path)?;
                 }
             }
         }
@@ -7685,19 +7729,22 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
     }
 
     /// Recursively make all files in a directory writable so they can be deleted.
-    fn make_writable_recursive(dir: &Path) {
-        if let Ok(entries) = fs::read_dir(dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_dir() {
-                    Self::make_writable_recursive(&path);
-                } else if let Ok(meta) = fs::metadata(&path) {
-                    let mut perms = meta.permissions();
-                    perms.set_readonly(false);
-                    let _ = fs::set_permissions(&path, perms);
-                }
+    #[cfg(any(test, windows))]
+    fn make_writable_recursive(dir: &Path) -> Result<()> {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path)?;
+            if meta.is_dir() {
+                Self::make_writable_recursive(&path)?;
+            } else if meta.is_file() {
+                let mut perms = meta.permissions();
+                perms.set_readonly(false);
+                fs::set_permissions(&path, perms)
+                    .with_context(|| format!("making store file removable {}", path.display()))?;
             }
         }
+        Ok(())
     }
 
     /// List all entries for display.

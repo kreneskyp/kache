@@ -358,6 +358,7 @@ mod tests {
             let mut saved = Vec::new();
             for (key, value) in [
                 ("KACHE_CONFIG", Some(config.as_os_str().to_owned())),
+                ("KACHE_LOCAL_ONLY", Some(std::ffi::OsString::from("false"))),
                 (
                     "KACHE_PLANNER_ENDPOINT",
                     endpoint.map(std::ffi::OsString::from),

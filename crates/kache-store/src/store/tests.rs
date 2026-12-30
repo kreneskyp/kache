@@ -4408,6 +4408,108 @@ fn sweep_orphan_blobs_respects_min_age() {
     assert!(orphan_path.exists());
 }
 
+#[cfg(unix)]
+#[test]
+fn sweep_orphan_blobs_reports_unlink_failure_without_a_success_count() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(test_config(dir.path())).unwrap();
+    let blob = store.blob_path(&"a".repeat(64));
+    let shard = blob.parent().unwrap();
+    fs::create_dir_all(shard).unwrap();
+    fs::write(&blob, b"orphan retained after unlink failure").unwrap();
+    fs::set_permissions(shard, fs::Permissions::from_mode(0o500)).unwrap();
+
+    let result = store.sweep_orphan_blobs(Duration::ZERO);
+    fs::set_permissions(shard, fs::Permissions::from_mode(0o700)).unwrap();
+    let error = result.unwrap_err();
+    assert!(format!("{error:#}").contains(&blob.display().to_string()));
+    assert!(
+        store.db.is_autocommit(),
+        "a failed sweep releases its writer lock"
+    );
+    assert_eq!(
+        fs::read(&blob).unwrap(),
+        b"orphan retained after unlink failure"
+    );
+
+    let swept = store.sweep_orphan_blobs(Duration::ZERO).unwrap();
+    assert_eq!(swept.removed, 1);
+    assert_eq!(swept.bytes_reclaimed, 36);
+    assert!(!blob.exists());
+}
+
+#[test]
+fn sweep_orphan_blobs_rechecks_a_concurrent_publish_before_unlinking() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = test_config(dir.path());
+    let store = Store::open(&config).unwrap();
+    let payload = b"concurrently published output";
+    let hash = blake3::hash(payload).to_hex().to_string();
+    let blob = store.blob_path(&hash);
+    fs::create_dir_all(blob.parent().unwrap()).unwrap();
+    fs::write(&blob, payload).unwrap();
+    let output = dir.path().join("publisher.rlib");
+    fs::write(&output, payload).unwrap();
+    let (scanned_tx, scanned_rx) = std::sync::mpsc::sync_channel(0);
+    let (published_tx, published_rx) = std::sync::mpsc::sync_channel(0);
+
+    std::thread::scope(|scope| {
+        let publisher = scope.spawn(move || {
+            scanned_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            let writer = Store::open(&config).unwrap();
+            writer
+                .put(
+                    "concurrent-publisher",
+                    "live",
+                    &["lib".into()],
+                    &[],
+                    "host",
+                    "dev",
+                    &[(output, "liblive.rlib".into())],
+                    "",
+                    "",
+                )
+                .unwrap();
+            published_tx.send(()).unwrap();
+        });
+        let swept = store
+            .sweep_orphan_blobs_after_scan(Duration::ZERO, || {
+                scanned_tx.send(()).unwrap();
+                published_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            })
+            .unwrap();
+        publisher.join().unwrap();
+        assert_eq!(swept.scanned, 1);
+        assert_eq!(swept.removed, 0, "a new reference wins over the stale scan");
+        assert_eq!(swept.bytes_reclaimed, 0);
+    });
+    assert_eq!(fs::read(&blob).unwrap(), payload);
+    assert!(store.get("concurrent-publisher").unwrap().is_some());
+}
+
+#[test]
+fn sweep_orphan_blobs_does_not_count_a_file_removed_after_its_scan() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(test_config(dir.path())).unwrap();
+    let blob = store.blob_path(&"a".repeat(64));
+    fs::create_dir_all(blob.parent().unwrap()).unwrap();
+    fs::write(&blob, b"removed by another owner").unwrap();
+
+    let swept = store
+        .sweep_orphan_blobs_after_scan(Duration::ZERO, || {
+            fs::remove_file(&blob).unwrap();
+        })
+        .unwrap();
+
+    assert_eq!(swept.scanned, 1);
+    assert_eq!(swept.removed, 0);
+    assert_eq!(swept.bytes_reclaimed, 0);
+    assert!(store.db.is_autocommit());
+    assert!(!blob.exists());
+}
+
 #[test]
 fn reconcile_blob_index_repairs_refcounts_and_stale_rows_idempotently() {
     let dir = tempfile::tempdir().unwrap();
@@ -7835,6 +7937,104 @@ fn test_store_clear() {
     assert!(store.contains("k1"));
     store.clear().unwrap();
     assert!(!store.contains("k1"));
+}
+
+#[cfg(unix)]
+#[test]
+fn clear_reports_a_failed_directory_removal_and_can_resume() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = test_config(dir.path());
+    let store = Store::open(&config).unwrap();
+    let retained = config.store_dir().join("retained");
+    let nested = retained.join("nested");
+    fs::create_dir_all(&nested).unwrap();
+    let artifact = nested.join("artifact");
+    fs::write(&artifact, b"still on disk").unwrap();
+    fs::set_permissions(&nested, fs::Permissions::from_mode(0o500)).unwrap();
+
+    let result = store.clear();
+    fs::set_permissions(&nested, fs::Permissions::from_mode(0o700)).unwrap();
+    let error = result.unwrap_err();
+    assert!(format!("{error:#}").contains(&retained.display().to_string()));
+    assert!(format!("{error:#}").contains("cache clear is incomplete"));
+    assert_eq!(fs::read(&artifact).unwrap(), b"still on disk");
+
+    store.clear().unwrap();
+    assert!(
+        !retained.exists(),
+        "a later clear can finish the failed removal"
+    );
+}
+
+#[test]
+fn clear_directory_removal_accepts_an_already_removed_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let removed = dir.path().join("already-removed");
+    fs::create_dir(&removed).unwrap();
+    fs::remove_dir(&removed).unwrap();
+
+    remove_store_directory(&removed).unwrap();
+
+    assert!(!removed.exists());
+}
+
+#[test]
+fn clear_windows_preparation_recurses_without_following_symlinks() {
+    let dir = tempfile::tempdir().unwrap();
+    let nested = dir.path().join("store/nested");
+    fs::create_dir_all(&nested).unwrap();
+    let artifact = nested.join("artifact");
+    fs::write(&artifact, b"read-only store content").unwrap();
+    let mut permissions = fs::metadata(&artifact).unwrap().permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(&artifact, permissions).unwrap();
+    #[cfg(unix)]
+    let outside = {
+        let outside = dir.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        let external = outside.join("artifact");
+        fs::write(&external, b"unrelated output").unwrap();
+        let mut permissions = fs::metadata(&external).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&external, permissions).unwrap();
+        std::os::unix::fs::symlink(&outside, nested.join("directory-link")).unwrap();
+        std::os::unix::fs::symlink(&external, nested.join("file-link")).unwrap();
+        external
+    };
+
+    Store::make_writable_recursive(&dir.path().join("store")).unwrap();
+
+    assert!(!fs::metadata(&artifact).unwrap().permissions().readonly());
+    assert_eq!(fs::read(&artifact).unwrap(), b"read-only store content");
+    #[cfg(unix)]
+    assert!(fs::metadata(&outside).unwrap().permissions().readonly());
+}
+
+#[cfg(unix)]
+#[test]
+fn clear_keeps_a_hardlinked_build_output_read_only() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(test_config(dir.path())).unwrap();
+    let blob = store.blob_path(&"a".repeat(64));
+    fs::create_dir_all(blob.parent().unwrap()).unwrap();
+    fs::write(&blob, b"shared live output").unwrap();
+    let output = dir.path().join("live-output.rlib");
+    fs::hard_link(&blob, &output).unwrap();
+    fs::set_permissions(&blob, fs::Permissions::from_mode(0o444)).unwrap();
+
+    store.clear().unwrap();
+
+    assert!(!blob.exists());
+    assert_eq!(fs::read(&output).unwrap(), b"shared live output");
+    assert_eq!(
+        fs::metadata(&output).unwrap().permissions().mode() & 0o777,
+        0o444,
+        "unlinking a store name must not make the live output writable"
+    );
 }
 
 /// A tagged Cargo target directory at `target`.

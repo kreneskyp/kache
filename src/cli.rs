@@ -4895,7 +4895,10 @@ pub fn purge(config: &Config, crate_filter: Option<&str>) -> Result<()> {
         }
     } else {
         store.clear()?;
-        println!("Cleared entire local store.");
+        println!(
+            "{}",
+            cache_clear_summary(store.entry_count()?, store.physical_size()?)
+        );
         // Runs a target directory still links to stay: removing them would
         // break its next build.
         let sweep = crate::build_script::sweep_hermetic_out_dirs(
@@ -4909,6 +4912,14 @@ pub fn purge(config: &Config, crate_filter: Option<&str>) -> Result<()> {
     }
 
     Ok(())
+}
+
+fn cache_clear_summary(entries: usize, blob_bytes: u64) -> String {
+    format!(
+        "Removed local cache contents. Current index: {}, {} registered blob contents.\nConcurrent builds may publish new data. This is not allocated disk usage: target files and the live index can retain space.\nUse `kache doctor --repair` for unreferenced blob files.",
+        term::counted(entries as u64, "entry", "entries"),
+        term::bytes(blob_bytes)
+    )
 }
 
 /// Outcome of one key press in the interactive `clean` selector.
@@ -5383,7 +5394,7 @@ fn removal_words(what: &CacheClean, entries: usize, bytes: u64) -> String {
             term::bytes(bytes)
         ),
         _ => format!(
-            "all {} cache entr{plural} ({})",
+            "all {} cache entr{plural} ({} registered blob contents)",
             term::count(entries as u64),
             term::bytes(bytes)
         ),
@@ -5394,7 +5405,7 @@ fn removal_words(what: &CacheClean, entries: usize, bytes: u64) -> String {
 fn cache_preview(what: &CacheClean, entries: usize, bytes: u64) -> String {
     match what {
         CacheClean::OlderThan(hours) => format!(
-            "Cache is {} in {}. This would evict the entries older than {}.",
+            "Cache index records {} of blob contents in {}. This would evict the entries older than {}.",
             term::bytes(bytes),
             term::counted(entries as u64, "entry", "entries"),
             window_label(*hours)
@@ -10313,25 +10324,41 @@ fn verify_store(config: &Config, checksums: bool, repair: bool) -> Result<Verify
     let mut total_blobs_on_disk: usize = 0;
     let mut orphaned_blobs: usize = 0;
 
-    if blobs_dir.exists()
-        && let Ok(prefix_dirs) = std::fs::read_dir(&blobs_dir)
+    if blobs_dir
+        .try_exists()
+        .with_context(|| format!("checking blob directory {}", blobs_dir.display()))?
     {
-        for prefix_entry in prefix_dirs.flatten() {
-            if !prefix_entry.path().is_dir() {
+        let prefix_dirs = std::fs::read_dir(&blobs_dir)
+            .with_context(|| format!("reading blob directory {}", blobs_dir.display()))?;
+        for prefix_entry in prefix_dirs {
+            let prefix_entry = prefix_entry
+                .with_context(|| format!("reading blob directory {}", blobs_dir.display()))?;
+            let prefix = prefix_entry.path();
+            if !prefix_entry
+                .file_type()
+                .with_context(|| format!("reading blob directory entry {}", prefix.display()))?
+                .is_dir()
+            {
                 continue;
             }
-            if let Ok(blob_files) = std::fs::read_dir(prefix_entry.path()) {
-                for blob_entry in blob_files.flatten() {
-                    let path = blob_entry.path();
-                    if !path.is_file() {
-                        continue;
-                    }
-                    total_blobs_on_disk += 1;
-                    if let Some(name) = path.file_name().and_then(|n| n.to_str())
-                        && !referenced_blobs.contains(name)
-                    {
-                        orphaned_blobs += 1;
-                    }
+            let blob_files = std::fs::read_dir(&prefix)
+                .with_context(|| format!("reading blob directory {}", prefix.display()))?;
+            for blob_entry in blob_files {
+                let blob_entry = blob_entry
+                    .with_context(|| format!("reading blob directory {}", prefix.display()))?;
+                let path = blob_entry.path();
+                if !blob_entry
+                    .file_type()
+                    .with_context(|| format!("reading blob directory entry {}", path.display()))?
+                    .is_file()
+                {
+                    continue;
+                }
+                total_blobs_on_disk += 1;
+                if let Some(name) = path.file_name().and_then(|n| n.to_str())
+                    && !referenced_blobs.contains(name)
+                {
+                    orphaned_blobs += 1;
                 }
             }
         }
@@ -10409,11 +10436,11 @@ fn verify_store(config: &Config, checksums: bool, repair: bool) -> Result<Verify
     if repair && orphaned_blobs > 0 {
         match store.sweep_orphan_blobs(std::time::Duration::from_secs(60)) {
             Ok(swept) => println!(
-                "Repairing: reclaimed {} orphan blobs ({})",
+                "Repairing: unlinked {} orphan blobs ({} of file contents, not disk blocks freed)",
                 swept.removed,
                 ByteSize(swept.bytes_reclaimed)
             ),
-            Err(e) => tracing::warn!("orphan-blob sweep failed: {e}"),
+            Err(error) => return Err(error).context("orphan-blob repair is incomplete"),
         }
     }
 

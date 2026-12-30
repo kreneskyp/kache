@@ -1741,6 +1741,149 @@ fn purge_on_empty_cache_succeeds() {
         .success();
 }
 
+#[cfg(unix)]
+#[test]
+fn cache_clear_reports_failed_removal_without_a_success_message() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let e = env();
+    let retained = e.cache.join("store/retained");
+    let nested = retained.join("nested");
+    std::fs::create_dir_all(&nested).unwrap();
+    let artifact = nested.join("artifact");
+    std::fs::write(&artifact, b"still on disk").unwrap();
+    std::fs::set_permissions(&nested, std::fs::Permissions::from_mode(0o500)).unwrap();
+
+    let result = e
+        .cmd()
+        .args(["clean", "--cache", "--yes"])
+        .output()
+        .unwrap();
+    std::fs::set_permissions(&nested, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    assert!(!result.status.success());
+    let error = String::from_utf8_lossy(&result.stderr);
+    assert!(error.contains(&retained.display().to_string()), "{error}");
+    assert!(error.contains("cache clear is incomplete"), "{error}");
+    assert!(
+        result.stdout.is_empty(),
+        "failed clear must not print completion"
+    );
+    assert_eq!(std::fs::read(&artifact).unwrap(), b"still on disk");
+
+    e.cmd()
+        .args(["clean", "--cache", "--yes"])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("Current index: 0 entries"))
+        .stdout(predicates::str::contains("not allocated disk usage"))
+        .stdout(predicates::str::contains("Cleared entire local store").not());
+    assert!(!retained.exists());
+}
+
+#[test]
+fn cache_clear_orphan_repair_uses_the_native_command_without_a_daemon_stop() {
+    let e = env();
+    let payload = b"abandoned orphan bytes";
+    let hash = blake3::hash(payload).to_hex().to_string();
+    let shard = e.cache.join("store/blobs").join(&hash[..2]);
+    std::fs::create_dir_all(&shard).unwrap();
+    let blob = shard.join(&hash);
+    std::fs::write(&blob, payload).unwrap();
+    filetime::set_file_mtime(&blob, filetime::FileTime::from_unix_time(1, 0)).unwrap();
+    let unrelated_file = e.cache.join("store/blobs/not-a-shard");
+    std::fs::write(&unrelated_file, b"keep unrelated file").unwrap();
+    let unrelated_directory = shard.join("b".repeat(64));
+    std::fs::create_dir(&unrelated_directory).unwrap();
+
+    e.cmd()
+        .args(["doctor", "--repair"])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains(
+            "Repairing: unlinked 1 orphan blobs",
+        ))
+        .stdout(predicates::str::contains(
+            "file contents, not disk blocks freed",
+        ));
+
+    assert!(
+        !blob.exists(),
+        "native repair must unlink the verified orphan"
+    );
+    assert_eq!(
+        std::fs::read(unrelated_file).unwrap(),
+        b"keep unrelated file"
+    );
+    assert!(unrelated_directory.is_dir());
+}
+
+#[cfg(unix)]
+#[test]
+fn cache_clear_orphan_repair_reports_a_refused_unlink() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let e = env();
+    let payload = b"orphan with a refused unlink";
+    let hash = blake3::hash(payload).to_hex().to_string();
+    let shard = e.cache.join("store/blobs").join(&hash[..2]);
+    std::fs::create_dir_all(&shard).unwrap();
+    let blob = shard.join(&hash);
+    std::fs::write(&blob, payload).unwrap();
+    filetime::set_file_mtime(&blob, filetime::FileTime::from_unix_time(1, 0)).unwrap();
+    std::fs::set_permissions(&shard, std::fs::Permissions::from_mode(0o500)).unwrap();
+
+    let result = e.cmd().args(["doctor", "--repair"]).output().unwrap();
+    std::fs::set_permissions(&shard, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    assert!(!result.status.success());
+    let error = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        error.contains("orphan-blob repair is incomplete"),
+        "{error}"
+    );
+    assert!(error.contains(&blob.display().to_string()), "{error}");
+    assert!(!String::from_utf8_lossy(&result.stdout).contains("Repairing: unlinked"));
+    assert_eq!(std::fs::read(&blob).unwrap(), payload);
+}
+
+#[cfg(unix)]
+#[test]
+fn cache_clear_orphan_scan_refuses_unreadable_root_and_shard() {
+    use std::os::unix::fs::PermissionsExt;
+
+    for option in ["--repair", "--verify"] {
+        for unreadable_root in [false, true] {
+            let e = env();
+            let payload = b"aged orphan behind an unreadable directory";
+            let hash = blake3::hash(payload).to_hex().to_string();
+            let root = e.cache.join("store/blobs");
+            let shard = root.join(&hash[..2]);
+            std::fs::create_dir_all(&shard).unwrap();
+            let blob = shard.join(&hash);
+            std::fs::write(&blob, payload).unwrap();
+            filetime::set_file_mtime(&blob, filetime::FileTime::from_unix_time(1, 0)).unwrap();
+            let unreadable = if unreadable_root { &root } else { &shard };
+            std::fs::set_permissions(unreadable, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+            let result = e.cmd().args(["doctor", option]).output().unwrap();
+            std::fs::set_permissions(unreadable, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+            assert!(
+                !result.status.success(),
+                "{option}, unreadable_root={unreadable_root}"
+            );
+            let error = String::from_utf8_lossy(&result.stderr);
+            assert!(error.contains("reading blob directory"), "{error}");
+            assert!(error.contains(&unreadable.display().to_string()), "{error}");
+            let output = String::from_utf8_lossy(&result.stdout);
+            assert!(!output.contains("Cache verification complete"), "{output}");
+            assert!(!output.contains("Blobs: 0 total"), "{output}");
+            assert_eq!(std::fs::read(&blob).unwrap(), payload);
+        }
+    }
+}
+
 #[test]
 fn why_miss_on_unknown_crate_succeeds() {
     let e = env();

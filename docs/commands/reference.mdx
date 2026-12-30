@@ -139,7 +139,11 @@ kache clean --cache --dry-run
 kache clean --cache
 ```
 
-`--cache` empties the main store instead of removing target directories; volume shards keep their entries. It asks first, and without a terminal it removes nothing unless `--yes` is set. It also deletes the index files kept after index corruption, and says how many before it asks. It removes hermetic build-script runs that no target directory links to. Tracked target directories stay tracked.
+`--cache` removes the main store's entries and directories instead of removing target directories; volume shards keep their entries. It asks first, and without a terminal it removes nothing unless `--yes` is set. It also deletes the index files kept after index corruption, and says how many before it asks. It removes hermetic build-script runs that no target directory links to. Tracked target directories stay tracked.
+
+A failed directory removal returns an error naming the path; it never reports a full clear after ignoring that failure. The completion report shows the current indexed entries and registered blob contents. Those are observations during a live build, not allocated disk usage: concurrent builds can publish new data, the live index stays, and target files can retain shared blocks after the store's name is removed. `--dry-run`'s byte total is also registered blob contents, not every byte under the cache directory.
+
+`kache doctor --repair` can reclaim unreferenced blob files without stopping the daemon. It checks references under the store writer lock, leaves recently materialized blobs for concurrent publishers, and reports a failed unlink instead of counting it as reclaimed. Its blob-byte total describes file contents unlinked, not disk blocks freed.
 
 You rarely need `--cache`: the daemon evicts entries on its own to keep the cache under `cache.local_max_size`, starting with entries of dependency versions no tracked checkout's `Cargo.lock` lists, then stale, rarely hit entries that free the most space. For scripts, `--cache --stale 30d` evicts entries older than that and `--cache --stale-schema` removes entries created with old or unrecorded key schemas, both without asking; `--crate serde` removes one crate's entries after asking.
 

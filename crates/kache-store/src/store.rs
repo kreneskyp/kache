@@ -7706,7 +7706,10 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
                         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                         Err(error) => {
                             return Err(error).with_context(|| {
-                                format!("removing store directory {}; cache clear is incomplete", path.display())
+                                format!(
+                                    "removing store directory {}; cache clear is incomplete",
+                                    path.display()
+                                )
                             });
                         }
                     }

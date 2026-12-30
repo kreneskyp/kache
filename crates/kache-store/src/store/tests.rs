@@ -4425,8 +4425,14 @@ fn sweep_orphan_blobs_reports_unlink_failure_without_a_success_count() {
     fs::set_permissions(shard, fs::Permissions::from_mode(0o700)).unwrap();
     let error = result.unwrap_err();
     assert!(format!("{error:#}").contains(&blob.display().to_string()));
-    assert!(store.db.is_autocommit(), "a failed sweep releases its writer lock");
-    assert_eq!(fs::read(&blob).unwrap(), b"orphan retained after unlink failure");
+    assert!(
+        store.db.is_autocommit(),
+        "a failed sweep releases its writer lock"
+    );
+    assert_eq!(
+        fs::read(&blob).unwrap(),
+        b"orphan retained after unlink failure"
+    );
 
     let swept = store.sweep_orphan_blobs(Duration::ZERO).unwrap();
     assert_eq!(swept.removed, 1);
@@ -7935,7 +7941,10 @@ fn clear_reports_a_failed_directory_removal_and_can_resume() {
     assert_eq!(fs::read(&artifact).unwrap(), b"still on disk");
 
     store.clear().unwrap();
-    assert!(!retained.exists(), "a later clear can finish the failed removal");
+    assert!(
+        !retained.exists(),
+        "a later clear can finish the failed removal"
+    );
 }
 
 #[cfg(unix)]

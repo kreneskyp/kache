@@ -1754,14 +1754,21 @@ fn cache_clear_reports_failed_removal_without_a_success_message() {
     std::fs::write(&artifact, b"still on disk").unwrap();
     std::fs::set_permissions(&nested, std::fs::Permissions::from_mode(0o500)).unwrap();
 
-    let result = e.cmd().args(["clean", "--cache", "--yes"]).output().unwrap();
+    let result = e
+        .cmd()
+        .args(["clean", "--cache", "--yes"])
+        .output()
+        .unwrap();
     std::fs::set_permissions(&nested, std::fs::Permissions::from_mode(0o700)).unwrap();
 
     assert!(!result.status.success());
     let error = String::from_utf8_lossy(&result.stderr);
     assert!(error.contains(&retained.display().to_string()), "{error}");
     assert!(error.contains("cache clear is incomplete"), "{error}");
-    assert!(result.stdout.is_empty(), "failed clear must not print completion");
+    assert!(
+        result.stdout.is_empty(),
+        "failed clear must not print completion"
+    );
     assert_eq!(std::fs::read(&artifact).unwrap(), b"still on disk");
 
     e.cmd()
@@ -1789,10 +1796,17 @@ fn cache_clear_orphan_repair_uses_the_native_command_without_a_daemon_stop() {
         .args(["doctor", "--repair"])
         .assert()
         .success()
-        .stdout(predicates::str::contains("Repairing: unlinked 1 orphan blobs"))
-        .stdout(predicates::str::contains("file contents, not disk blocks freed"));
+        .stdout(predicates::str::contains(
+            "Repairing: unlinked 1 orphan blobs",
+        ))
+        .stdout(predicates::str::contains(
+            "file contents, not disk blocks freed",
+        ));
 
-    assert!(!blob.exists(), "native repair must unlink the verified orphan");
+    assert!(
+        !blob.exists(),
+        "native repair must unlink the verified orphan"
+    );
 }
 
 #[test]

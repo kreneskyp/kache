@@ -1860,7 +1860,10 @@ fn cache_clear_orphan_scan_refuses_unreadable_root_and_shard() {
             let result = e.cmd().args(["doctor", option]).output().unwrap();
             std::fs::set_permissions(unreadable, std::fs::Permissions::from_mode(0o700)).unwrap();
 
-            assert!(!result.status.success(), "{option}, unreadable_root={unreadable_root}");
+            assert!(
+                !result.status.success(),
+                "{option}, unreadable_root={unreadable_root}"
+            );
             let error = String::from_utf8_lossy(&result.stderr);
             assert!(error.contains("reading blob directory"), "{error}");
             assert!(error.contains(&unreadable.display().to_string()), "{error}");

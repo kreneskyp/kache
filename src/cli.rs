@@ -10424,7 +10424,7 @@ fn verify_store(config: &Config, checksums: bool, repair: bool) -> Result<Verify
                 swept.removed,
                 ByteSize(swept.bytes_reclaimed)
             ),
-            Err(e) => tracing::warn!("orphan-blob sweep failed: {e}"),
+            Err(error) => return Err(error).context("orphan-blob repair is incomplete"),
         }
     }
 

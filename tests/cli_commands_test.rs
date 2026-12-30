@@ -1809,6 +1809,32 @@ fn cache_clear_orphan_repair_uses_the_native_command_without_a_daemon_stop() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn cache_clear_orphan_repair_reports_a_refused_unlink() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let e = env();
+    let payload = b"orphan with a refused unlink";
+    let hash = blake3::hash(payload).to_hex().to_string();
+    let shard = e.cache.join("store/blobs").join(&hash[..2]);
+    std::fs::create_dir_all(&shard).unwrap();
+    let blob = shard.join(&hash);
+    std::fs::write(&blob, payload).unwrap();
+    filetime::set_file_mtime(&blob, filetime::FileTime::from_unix_time(1, 0)).unwrap();
+    std::fs::set_permissions(&shard, std::fs::Permissions::from_mode(0o500)).unwrap();
+
+    let result = e.cmd().args(["doctor", "--repair"]).output().unwrap();
+    std::fs::set_permissions(&shard, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    assert!(!result.status.success());
+    let error = String::from_utf8_lossy(&result.stderr);
+    assert!(error.contains("orphan-blob repair is incomplete"), "{error}");
+    assert!(error.contains(&blob.display().to_string()), "{error}");
+    assert!(!String::from_utf8_lossy(&result.stdout).contains("Repairing: unlinked"));
+    assert_eq!(std::fs::read(&blob).unwrap(), payload);
+}
+
 #[test]
 fn why_miss_on_unknown_crate_succeeds() {
     let e = env();

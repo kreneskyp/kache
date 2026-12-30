@@ -409,6 +409,19 @@ fn unlink_blob(blob: &Path) {
     }
 }
 
+fn remove_store_directory(path: &Path) -> Result<()> {
+    match fs::remove_dir_all(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).with_context(|| {
+            format!(
+                "removing store directory {}; cache clear is incomplete",
+                path.display()
+            )
+        }),
+    }
+}
+
 fn hardlink_eligible<P: ArtifactPolicy>(store_name: &str, executable: bool) -> bool {
     if executable {
         return false;
@@ -7707,18 +7720,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
                 if entry.file_type()?.is_dir() {
                     #[cfg(windows)]
                     Self::make_writable_recursive(&path)?;
-                    match fs::remove_dir_all(&path) {
-                        Ok(()) => {}
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(error) => {
-                            return Err(error).with_context(|| {
-                                format!(
-                                    "removing store directory {}; cache clear is incomplete",
-                                    path.display()
-                                )
-                            });
-                        }
-                    }
+                    remove_store_directory(&path)?;
                 }
             }
         }
@@ -7727,7 +7729,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
     }
 
     /// Recursively make all files in a directory writable so they can be deleted.
-    #[cfg(windows)]
+    #[cfg(any(test, windows))]
     fn make_writable_recursive(dir: &Path) -> Result<()> {
         for entry in fs::read_dir(dir)? {
             let entry = entry?;

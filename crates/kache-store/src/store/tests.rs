@@ -4490,6 +4490,27 @@ fn sweep_orphan_blobs_rechecks_a_concurrent_publish_before_unlinking() {
 }
 
 #[test]
+fn sweep_orphan_blobs_does_not_count_a_file_removed_after_its_scan() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(test_config(dir.path())).unwrap();
+    let blob = store.blob_path(&"a".repeat(64));
+    fs::create_dir_all(blob.parent().unwrap()).unwrap();
+    fs::write(&blob, b"removed by another owner").unwrap();
+
+    let swept = store
+        .sweep_orphan_blobs_after_scan(Duration::ZERO, || {
+            fs::remove_file(&blob).unwrap();
+        })
+        .unwrap();
+
+    assert_eq!(swept.scanned, 1);
+    assert_eq!(swept.removed, 0);
+    assert_eq!(swept.bytes_reclaimed, 0);
+    assert!(store.db.is_autocommit());
+    assert!(!blob.exists());
+}
+
+#[test]
 fn reconcile_blob_index_repairs_refcounts_and_stale_rows_idempotently() {
     let dir = tempfile::tempdir().unwrap();
     let config = test_config(dir.path());
@@ -7945,6 +7966,50 @@ fn clear_reports_a_failed_directory_removal_and_can_resume() {
         !retained.exists(),
         "a later clear can finish the failed removal"
     );
+}
+
+#[test]
+fn clear_directory_removal_accepts_an_already_removed_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let removed = dir.path().join("already-removed");
+    fs::create_dir(&removed).unwrap();
+    fs::remove_dir(&removed).unwrap();
+
+    remove_store_directory(&removed).unwrap();
+
+    assert!(!removed.exists());
+}
+
+#[test]
+fn clear_windows_preparation_recurses_without_following_symlinks() {
+    let dir = tempfile::tempdir().unwrap();
+    let nested = dir.path().join("store/nested");
+    fs::create_dir_all(&nested).unwrap();
+    let artifact = nested.join("artifact");
+    fs::write(&artifact, b"read-only store content").unwrap();
+    let mut permissions = fs::metadata(&artifact).unwrap().permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(&artifact, permissions).unwrap();
+    #[cfg(unix)]
+    let outside = {
+        let outside = dir.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        let external = outside.join("artifact");
+        fs::write(&external, b"unrelated output").unwrap();
+        let mut permissions = fs::metadata(&external).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&external, permissions).unwrap();
+        std::os::unix::fs::symlink(&outside, nested.join("directory-link")).unwrap();
+        std::os::unix::fs::symlink(&external, nested.join("file-link")).unwrap();
+        external
+    };
+
+    Store::make_writable_recursive(&dir.path().join("store")).unwrap();
+
+    assert!(!fs::metadata(&artifact).unwrap().permissions().readonly());
+    assert_eq!(fs::read(&artifact).unwrap(), b"read-only store content");
+    #[cfg(unix)]
+    assert!(fs::metadata(&outside).unwrap().permissions().readonly());
 }
 
 #[cfg(unix)]

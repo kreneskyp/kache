@@ -1791,6 +1791,10 @@ fn cache_clear_orphan_repair_uses_the_native_command_without_a_daemon_stop() {
     let blob = shard.join(&hash);
     std::fs::write(&blob, payload).unwrap();
     filetime::set_file_mtime(&blob, filetime::FileTime::from_unix_time(1, 0)).unwrap();
+    let unrelated_file = e.cache.join("store/blobs/not-a-shard");
+    std::fs::write(&unrelated_file, b"keep unrelated file").unwrap();
+    let unrelated_directory = shard.join("b".repeat(64));
+    std::fs::create_dir(&unrelated_directory).unwrap();
 
     e.cmd()
         .args(["doctor", "--repair"])
@@ -1807,6 +1811,11 @@ fn cache_clear_orphan_repair_uses_the_native_command_without_a_daemon_stop() {
         !blob.exists(),
         "native repair must unlink the verified orphan"
     );
+    assert_eq!(
+        std::fs::read(unrelated_file).unwrap(),
+        b"keep unrelated file"
+    );
+    assert!(unrelated_directory.is_dir());
 }
 
 #[cfg(unix)]
